@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 #
-# kiosk-setup.sh - Debian minimal browser-kiosk installer (hotel business centers)
-# Version 2.0
+# kiosk-setup.sh - Debian browser-kiosk installer (hotel business centers)
+# Version 3.0
 #
-# Run on a FRESH Debian 12/13 netinst install (no desktop environment selected):
+# Run on Debian 12/13, either a fresh netinst (no desktop) or a machine that already
+# has a desktop installed (the script can bring it back to a minimal system):
 #   wget -O kiosk-setup.sh https://raw.githubusercontent.com/<you>/<repo>/main/kiosk-setup.sh
 #   sudo bash kiosk-setup.sh          (or:  su -   then   bash kiosk-setup.sh)
 #
-# Stack: Xorg + Openbox (no desktop environment) + Chromium or Firefox ESR.
+# Stack: Xorg + Openbox (no desktop environment) + Chromium or Firefox ESR,
+# started by the machine's login manager (LightDM, SDDM or GDM3) with autologin.
 # The script is interactive and can be re-run safely (it overwrites its own files).
 #
 set -Eeuo pipefail
@@ -15,11 +17,23 @@ set -Eeuo pipefail
 # "su" without the dash keeps the user's PATH, which lacks /usr/sbin (usermod, locale-gen, ...)
 export PATH="/usr/local/sbin:/usr/sbin:/sbin:$PATH"
 
-SCRIPT_VERSION="2.0"
+SCRIPT_VERSION="3.0"
 LOG_FILE="/var/log/kiosk-setup.log"
 CONF_DIR="/etc/kiosk"
 LIB_DIR="/usr/local/lib/kiosk"
 CHROMIUM_POLICY_DIR="/etc/chromium/policies/managed"
+
+# Paths that are overridden by the test-suite
+XSESSIONS_DIR="/usr/share/xsessions"
+DEFAULT_DM_FILE="/etc/X11/default-display-manager"
+LIGHTDM_CONF_DIR="/etc/lightdm/lightdm.conf.d"
+LIGHTDM_MAIN_CONF="/etc/lightdm/lightdm.conf"
+SDDM_CONF_DIR="/etc/sddm.conf.d"
+SDDM_MAIN_CONF="/etc/sddm.conf"
+GDM_DIR="/etc/gdm3"
+ACCOUNTS_DIR="/var/lib/AccountsService/users"
+PRINTERS_CONF="/etc/cups/printers.conf"
+REMOVAL_LIST_FILE="/var/log/kiosk-setup-removal-list.txt"
 
 # ----------------------------------------------------------------------------
 # Output helpers
@@ -90,6 +104,89 @@ valid_url() {
 valid_username() { [[ "$1" =~ ^[a-z_][a-z0-9_-]{0,30}$ ]]; }
 valid_hostname() { [[ "$1" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]]; }
 
+pkg_installed() { dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null | grep -qx installed; }
+
+# ----------------------------------------------------------------------------
+# Detection: desktop environment, login manager, printers
+# ----------------------------------------------------------------------------
+DESKTOP_MARKERS=(task-desktop task-gnome-desktop task-xfce-desktop task-kde-desktop
+    task-lxde-desktop task-lxqt-desktop task-mate-desktop task-cinnamon-desktop
+    gnome-shell xfce4-session plasma-desktop kde-plasma-desktop lxsession lxqt-session
+    mate-session-manager cinnamon-session)
+
+detect_desktop() { # prints the names of the desktop packages that are installed
+    local p found=()
+    for p in "${DESKTOP_MARKERS[@]}"; do
+        if pkg_installed "$p"; then found+=("$p"); fi
+    done
+    printf '%s' "${found[*]:-}"
+    return 0
+}
+
+detect_display_manager() { # prints lightdm|gdm3|sddm|lxdm|slim|xdm|nodm or nothing
+    local dm="" c
+    if [ -r "$DEFAULT_DM_FILE" ]; then
+        dm="$(basename "$(head -n1 "$DEFAULT_DM_FILE")")"
+    fi
+    case "$dm" in lightdm|gdm3|sddm|lxdm|slim|xdm|nodm) ;; *) dm="" ;; esac
+    if [ -n "$dm" ] && ! pkg_installed "$dm"; then dm=""; fi
+    if [ -z "$dm" ]; then
+        for c in lightdm sddm gdm3; do
+            if pkg_installed "$c"; then dm="$c"; break; fi
+        done
+    fi
+    printf '%s' "$dm"
+    return 0
+}
+
+detect_existing_printers() { # prints "name|model|device-uri" lines if CUPS is installed
+    pkg_installed cups-daemon || pkg_installed cups || return 0
+    local out=""
+    if [ -r "$PRINTERS_CONF" ]; then
+        out="$(awk '
+            /^<(Default)?Printer / { name=$2; sub(/>$/, "", name); model=""; uri=""; next }
+            /^MakeModel /          { model=substr($0, 11); next }
+            /^DeviceURI /          { uri=$2; next }
+            /^<\/(Default)?Printer>/ { if (name != "") printf "%s|%s|%s\n", name, model, uri; name="" }
+        ' "$PRINTERS_CONF")"
+    fi
+    if [ -z "$out" ] && command -v lpstat >/dev/null 2>&1; then
+        out="$(lpstat -v 2>/dev/null | sed -n 's/^device for \([^:]*\): \(.*\)$/\1||\2/p' || true)"
+    fi
+    printf '%s' "$out"
+    return 0
+}
+
+# Packages that are removed to bring a desktop machine back to a minimal system
+REMOVE_DE_RE='task-desktop|task-[a-z-]+-desktop|xfce4|xfce4-.*|xfce-.*|xfwm4|xfdesktop4|thunar|thunar-.*|tumbler|tumbler-.*|mousepad|ristretto|parole|orage|xfburn|xfconf|exo-utils|light-locker|catfish|gigolo|xarchiver|engrampa|lightdm-settings|network-manager-gnome|blueman|pavucontrol|gnome|gnome-core|gnome-.*|nautilus|nautilus-.*|mutter|gjs|evince|evince-.*|eog|eog-.*|file-roller|totem|totem-.*|cheese|rhythmbox|rhythmbox-.*|shotwell|simple-scan|seahorse|baobab|yelp|yelp-.*|evolution|evolution-.*|gedit|gedit-.*|kde-.*|plasma-.*|kwin-.*|dolphin|dolphin-.*|konsole|kate|kate-.*|okular|ark|gwenview|spectacle|kdeconnect|kscreen|khelpcenter|kmail|korganizer|kontact|akonadi-.*|systemsettings|powerdevil|bluedevil|kinfocenter|kmenuedit|kwrite|kwalletmanager|print-manager|breeze|breeze-.*|lxde|lxde-.*|lxqt|lxqt-.*|lxsession|lxsession-.*|lxpanel|lxpanel-.*|lxappearance|lxterminal|lxtask|lxrandr|lxinput|lxmusic|mate-.*|caja|caja-.*|atril|atril-.*|pluma|marco|mozo|eom|cinnamon|cinnamon-.*|muffin|nemo|nemo-.*|lxdm|slim|xdm|nodm|xscreensaver|xscreensaver-.*'
+REMOVE_APPS_RE='libreoffice.*|thunderbird.*|vlc.*|transmission-.*|hexchat.*|pidgin.*|gimp.*|inkscape.*|audacious.*|celluloid.*|brasero.*|k3b|aisleriot|five-or-more|four-in-a-row|hitori|iagno|lightsoff|quadrapassel|swell-foop|tali|atomix|epiphany-browser|konqueror|falkon|midori|qutebrowser'
+# ...except these, which match the patterns above but are harmless
+REMOVE_KEEP_RE='gnome-keyring.*|gnome-themes-extra.*|gnome-icon-theme'
+
+build_removal_list() { # fills REMOVE_PKGS (needs BROWSER)
+    REMOVE_PKGS=()
+    local re="$REMOVE_DE_RE|$REMOVE_APPS_RE" p
+    if [ "$BROWSER" = "chromium" ]; then
+        re="$re|firefox|firefox-l10n-.*|firefox-esr|firefox-esr-l10n-.*"
+    else
+        re="$re|chromium|chromium-.*"
+    fi
+    # gdm3 cannot work without GNOME Shell: it is replaced by LightDM
+    if [ "$(detect_display_manager)" = "gdm3" ]; then re="$re|gdm3"; fi
+    while IFS= read -r p; do
+        if [ -n "$p" ]; then REMOVE_PKGS+=("$p"); fi
+    done < <(dpkg-query -W -f='${Package} ${db:Status-Status}\n' 2>/dev/null \
+        | awk -v re="$re" -v keep="$REMOVE_KEEP_RE" \
+            '$2=="installed" && $1 ~ ("^(" re ")$") && $1 !~ ("^(" keep ")$") {print $1}' | sort -u)
+    return 0
+}
+
+protected_re() { # packages whose removal means the cleanup must not run
+    local b
+    if [ "$BROWSER" = "chromium" ]; then b='chromium|chromium-.*'; else b="$BROWSER|$BROWSER-.*"; fi
+    printf '%s' "openbox|pcmanfm|libfm[a-z0-9-]*|$b|network-manager|wpasupplicant|openssh-server|sudo|cups|cups-.*|printer-driver-.*|hplip|lightdm|lightdm-gtk-greeter|sddm|xserver-xorg|xserver-xorg-core|xorg|systemd|systemd-sysv|udisks2|unattended-upgrades|cron|locales|console-setup|keyboard-configuration|xprintidle|dbus|dbus-x11|dbus-user-session|pipewire|wireplumber|apt|dpkg|linux-image-.*|grub-.*|firmware-.*|bash|coreutils|libc6"
+}
+
 # ----------------------------------------------------------------------------
 # Pre-flight
 # ----------------------------------------------------------------------------
@@ -125,6 +222,34 @@ check_system() {
 # ----------------------------------------------------------------------------
 # Questions
 # ----------------------------------------------------------------------------
+ask_cleanup() { # offers to remove an existing desktop environment (sets DO_CLEANUP)
+    DO_CLEANUP=0
+    DESKTOP_FOUND="$(detect_desktop)"
+    [ -n "$DESKTOP_FOUND" ] || return 0
+    build_removal_list
+    [ "${#REMOVE_PKGS[@]}" -gt 0 ] || return 0
+    printf '%s\n' "${REMOVE_PKGS[@]}" >"$REMOVAL_LIST_FILE"
+    {
+        echo
+        echo "A desktop environment is installed on this machine (found: $DESKTOP_FOUND)."
+        echo "To bring it back to a minimal system, these ${#REMOVE_PKGS[@]} packages would be REMOVED"
+        echo "(plus the libraries nobody needs any more afterwards):"
+        head -n 60 "$REMOVAL_LIST_FILE" | paste -sd' ' | fold -s -w 76 | sed 's/^/  /'
+        if [ "${#REMOVE_PKGS[@]}" -gt 60 ]; then
+            echo "  ... and $((${#REMOVE_PKGS[@]} - 60)) more. Full list: $REMOVAL_LIST_FILE"
+        fi
+        echo "Kept: printing (CUPS and your printers), networking, SSH, the chosen browser."
+        if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || [ "${XDG_SESSION_TYPE:-}" = "x11" ] \
+            || [ "${XDG_SESSION_TYPE:-}" = "wayland" ]; then
+            echo
+            echo "WARNING: this looks like a graphical session. Removing the desktop can close it in the"
+            echo "middle of the installation. Run the script from a text console (Ctrl+Alt+F3) or over SSH."
+        fi
+    } >/dev/tty
+    if ask_yn "Remove the desktop environment and these applications?" N; then DO_CLEANUP=1; fi
+    return 0
+}
+
 collect_answers() {
     say "Kiosk setup v$SCRIPT_VERSION - a few questions"
 
@@ -171,12 +296,27 @@ collect_answers() {
         echo "Invalid hostname." >/dev/tty
     done
 
+    ask_cleanup
+
     if ask_yn "Make USB storage read-only for guests?" Y; then USB_RO=1; else USB_RO=0; fi
 
-    WANT_CUPS=0; ALL_DRIVERS=0
-    if ask_yn "Install printing support (CUPS)?" Y; then
-        WANT_CUPS=1
-        if ask_yn "  Also install ALL printer drivers (large; most network printers don't need it)?" N; then ALL_DRIVERS=1; fi
+    WANT_CUPS=0; ALL_DRIVERS=0; CUPS_KEEP=0
+    EXISTING_PRINTERS="$(detect_existing_printers)"
+    if [ -n "$EXISTING_PRINTERS" ]; then
+        {
+            echo
+            echo "CUPS is already installed and these printers are configured:"
+            while IFS='|' read -r pname pmodel puri; do
+                printf '  - %s  (%s)  %s\n' "$pname" "${pmodel:-unknown model}" "${puri:-no device URI}"
+            done <<<"$EXISTING_PRINTERS"
+        } >/dev/tty
+        if ask_yn "Keep the existing printing setup and skip the CUPS installation?" Y; then CUPS_KEEP=1; fi
+    fi
+    if [ "$CUPS_KEEP" = 0 ]; then
+        if ask_yn "Install printing support (CUPS)?" Y; then
+            WANT_CUPS=1
+            if ask_yn "  Also install ALL printer drivers (large; most network printers don't need it)?" N; then ALL_DRIVERS=1; fi
+        fi
     fi
 
     if ask_yn "Install audio (PipeWire)?" Y; then WANT_AUDIO=1; else WANT_AUDIO=0; fi
@@ -228,16 +368,26 @@ collect_answers() {
 }
 
 confirm_answers() {
+    local dm_now printing desktop
+    dm_now="$(detect_display_manager)"
+    if [ "$CUPS_KEEP" = 1 ]; then printing="existing setup kept (cups-browsed disabled)"
+    elif [ "$WANT_CUPS" = 1 ]; then printing="install$([ "$ALL_DRIVERS" = 1 ] && echo " + all drivers")"
+    else printing="no"; fi
+    if [ "$DO_CLEANUP" = 1 ]; then desktop="REMOVE ${#REMOVE_PKGS[@]} packages (list: $REMOVAL_LIST_FILE)"
+    elif [ -n "${DESKTOP_FOUND:-}" ]; then desktop="keep it (found: $DESKTOP_FOUND)"
+    else desktop="none installed"; fi
     cat >/dev/tty <<EOF
 
 ---------------- Summary ----------------
- Kiosk user .......... $KIOSK_USER (no password, autologin on tty1)
+ Kiosk user .......... $KIOSK_USER (no password, autologin)
+ Login manager ....... ${dm_now:-none: LightDM will be installed}
+ Desktop cleanup ..... $desktop
  Browser ............. $BROWSER
  Start page .......... $START_URL
  Idle reset .......... $IDLE_MINUTES min
  Hostname ............ $NEW_HOSTNAME
  USB read-only ....... $([ "$USB_RO" = 1 ] && echo yes || echo no)
- Printing (CUPS) ..... $([ "$WANT_CUPS" = 1 ] && echo yes || echo no)$([ "$ALL_DRIVERS" = 1 ] && echo " + all drivers")
+ Printing (CUPS) ..... $printing
  Audio ............... $([ "$WANT_AUDIO" = 1 ] && echo yes || echo no)
  Extra fonts ......... $([ "$WANT_FONTS" = 1 ] && echo yes || echo no)
  SSH ................. $([ "$WANT_SSH" = 1 ] && echo "yes, admin '$ADMIN_USER' ($([ -n "$ADMIN_PUBKEY" ] && echo "key only" || echo "password allowed"))" || echo no)
@@ -288,11 +438,18 @@ step_apt() {
     DEBIAN_FRONTEND=noninteractive apt-get upgrade "${APT_OPTS[@]}"
 }
 
+harden_cups_browsed() {
+    # cups-browsed auto-discovers remote printers: not wanted on a guest network
+    systemctl disable --now cups-browsed.service >/dev/null 2>&1 || true
+    systemctl mask cups-browsed.service >/dev/null 2>&1 || true
+    return 0
+}
+
 step_packages() {
     say "Installing packages"
     apt_install \
         ca-certificates cron locales console-setup keyboard-configuration systemd-timesyncd \
-        xserver-xorg xserver-xorg-legacy xinit x11-xserver-utils x11-xkb-utils xprintidle \
+        xserver-xorg x11-xserver-utils x11-xkb-utils xprintidle \
         libgl1-mesa-dri dbus-x11 dbus-user-session libpam-systemd \
         openbox pcmanfm xdg-utils adwaita-icon-theme udisks2 gvfs gvfs-backends \
         fonts-liberation fonts-dejavu-core unattended-upgrades
@@ -314,17 +471,18 @@ step_packages() {
         BROWSER="$p"
     fi
 
-    [ "$WANT_FONTS" = 1 ] && apt_try fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji
+    if [ "$WANT_FONTS" = 1 ]; then apt_try fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji; fi
     if [ "$WANT_AUDIO" = 1 ]; then
         apt_install pipewire pipewire-pulse pipewire-alsa wireplumber alsa-utils
         systemctl --global enable pipewire.socket pipewire-pulse.socket wireplumber.service >/dev/null 2>&1 || true
     fi
     if [ "$WANT_CUPS" = 1 ]; then
         apt_install cups cups-filters
-        [ "$ALL_DRIVERS" = 1 ] && apt_try printer-driver-all
-        # cups-browsed auto-discovers remote printers: not wanted on a guest network
-        systemctl disable --now cups-browsed.service >/dev/null 2>&1 || true
-        systemctl mask cups-browsed.service >/dev/null 2>&1 || true
+        if [ "$ALL_DRIVERS" = 1 ]; then apt_try printer-driver-all; fi
+        harden_cups_browsed
+    elif [ "$CUPS_KEEP" = 1 ]; then
+        echo "Keeping the existing CUPS installation and printers."
+        harden_cups_browsed
     fi
     return 0
 }
@@ -334,6 +492,7 @@ step_packages() {
 # ----------------------------------------------------------------------------
 step_user() {
     say "Creating the kiosk user ($KIOSK_USER)"
+    local g
     if id "$KIOSK_USER" >/dev/null 2>&1; then
         warn "User $KIOSK_USER already exists: reusing it."
         if id -nG "$KIOSK_USER" | tr ' ' '\n' | grep -qx sudo; then
@@ -345,6 +504,10 @@ step_user() {
     fi
     passwd -l "$KIOSK_USER" >/dev/null
     usermod -aG audio,video "$KIOSK_USER"
+    # some login managers only autologin members of these groups (when they exist)
+    for g in nopasswdlogin autologin; do
+        if getent group "$g" >/dev/null; then usermod -aG "$g" "$KIOSK_USER"; fi
+    done
     KIOSK_HOME="$(getent passwd "$KIOSK_USER" | cut -d: -f6)"
     chmod 750 "$KIOSK_HOME"
 }
@@ -407,7 +570,7 @@ EOF
     # --- wipe: remove everything a guest may have left behind -------------
     cat >"$LIB_DIR/wipe.sh" <<'EOF'
 #!/bin/bash
-# Runs as the kiosk user at the start of every session.
+# Runs as the kiosk user before every browser start.
 [ -n "${HOME:-}" ] && [ "$HOME" != "/" ] || exit 1
 for d in Downloads Documents Desktop Music Pictures Videos Public Templates tmp .temp .cache \
          .local/share/Trash .local/share/recently-used.xbel .config/chromium .config/pcmanfm \
@@ -420,31 +583,25 @@ find /tmp -mindepth 1 -maxdepth 1 -user "$(id -un)" ! -name '.X*' ! -name '.ICE*
 exit 0
 EOF
 
-    # --- idle watcher: ends the session after N idle minutes ---------------
-    cat >"$LIB_DIR/idle-watcher.sh" <<'EOF'
-#!/bin/bash
-# Ends the X session after IDLE_MINUTES without keyboard/mouse input.
-# The login is then re-created automatically (getty autologin) and wipe.sh runs.
-. /etc/kiosk/kiosk.conf
-limit_ms=$((IDLE_MINUTES * 60 * 1000))
-while sleep 15; do
-    idle="$(xprintidle 2>/dev/null)" || continue
-    if [ "$idle" -ge "$limit_ms" ]; then
-        openbox --exit
-        exit 0
-    fi
-done
-EOF
-
-    # --- session: what runs inside X --------------------------------------
+    # --- session: runs inside X, started by the login manager --------------
     cat >"$LIB_DIR/session.sh" <<'EOF'
 #!/bin/bash
-# X session of the kiosk user (started by /etc/profile.d/kiosk-autostart.sh).
-. /etc/kiosk/kiosk.conf
-LIB=/usr/local/lib/kiosk
-export LANG=en_US.UTF-8 LANGUAGE=en_US:en
+# Kiosk X session. Started by the login manager (see /usr/share/xsessions/kiosk.desktop).
+# It stays alive: whenever the browser exits (closed, crashed, or idle timeout) the guest's
+# data is wiped and a fresh browser is started. No logout is needed.
+LIB="${KIOSK_LIB:-/usr/local/lib/kiosk}"
+CONF="${KIOSK_CONF:-/etc/kiosk/kiosk.conf}"
+POLL="${KIOSK_POLL_SECS:-5}"
+CRASH_WAIT="${KIOSK_CRASH_WAIT_SECS:-10}"
+APP_RE='chromium|firefox-esr|firefox|firefox-bin|pcmanfm'
 
-"$LIB/wipe.sh"
+LOG="$HOME/.kiosk-session.log"
+[ "$(stat -c %s "$LOG" 2>/dev/null || echo 0)" -gt 1048576 ] && : >"$LOG"
+exec >>"$LOG" 2>&1
+echo "=== kiosk session started $(date -Is) ==="
+
+export LANG=en_US.UTF-8 LANGUAGE=en_US:en
+. "$CONF"
 
 xset s off
 xset -dpms
@@ -463,22 +620,44 @@ launch_browser() {
     esac
 }
 
+kill_apps() {
+    pkill -u "$(id -u)" -x "$APP_RE" 2>/dev/null
+    sleep 2
+    pkill -9 -u "$(id -u)" -x "$APP_RE" 2>/dev/null
+    return 0
+}
+
 openbox --config-file "$LIB/openbox-rc.xml" &
 OB_PID=$!
-trap 'kill $(jobs -p) 2>/dev/null' EXIT
+trap 'kill "$OB_PID" 2>/dev/null' EXIT
 sleep 1
 
-# Browser: relaunch if it is closed or crashes
-(
-    while kill -0 "$OB_PID" 2>/dev/null; do
-        launch_browser
-        sleep 2
+while kill -0 "$OB_PID" 2>/dev/null; do
+    . "$CONF"                      # picks up changes of URL, browser and idle minutes
+    limit_ms=$((IDLE_MINUTES * 60 * 1000))
+    "$LIB/wipe.sh"
+    started=$SECONDS
+    echo "$(date -Is) starting $BROWSER"
+    launch_browser &
+    BPID=$!
+    fresh=1                        # no input since the browser started: do not reset again
+    while kill -0 "$BPID" 2>/dev/null && kill -0 "$OB_PID" 2>/dev/null; do
+        sleep "$POLL"
+        idle="$(xprintidle 2>/dev/null)"
+        [[ "$idle" =~ ^[0-9]+$ ]] || continue
+        if [ "$idle" -lt "$limit_ms" ]; then
+            fresh=0
+        elif [ "$fresh" = 0 ]; then
+            echo "$(date -Is) idle for $((idle / 60000)) min: resetting the session"
+            kill_apps
+            break
+        fi
     done
-) &
-
-"$LIB/idle-watcher.sh" &
-
-wait "$OB_PID"
+    wait "$BPID" 2>/dev/null
+    # a browser that dies at once (broken install, no display...) must not spin the CPU
+    if [ $((SECONDS - started)) -lt 5 ]; then sleep "$CRASH_WAIT"; fi
+done
+echo "=== kiosk session ended $(date -Is) ==="
 EOF
 
     # --- openbox: no menus/keybindings, browser maximized, file manager floating
@@ -526,7 +705,8 @@ EOF
 </openbox_config>
 EOF
 
-    chmod 755 "$LIB_DIR"/wipe.sh "$LIB_DIR"/idle-watcher.sh "$LIB_DIR"/session.sh
+    rm -f "$LIB_DIR/idle-watcher.sh"   # v2 leftover: the idle check now lives in session.sh
+    chmod 755 "$LIB_DIR"/wipe.sh "$LIB_DIR"/session.sh
     chmod 644 "$LIB_DIR"/openbox-rc.xml
     chown -R root:root "$LIB_DIR" "$CONF_DIR"
 }
@@ -534,10 +714,15 @@ EOF
 write_admin_helpers() {
     cat >/usr/local/sbin/kiosk-restart-session <<'EOF'
 #!/bin/bash
-# Ends the kiosk session; autologin starts a fresh one (re-reads /etc/kiosk/kiosk.conf).
+# Restarts the guest's browser: the session wipes everything, re-reads /etc/kiosk/kiosk.conf
+# and starts a fresh browser within a few seconds.
 [ "$(id -u)" -eq 0 ] || { echo "Run as root."; exit 1; }
 . /etc/kiosk/kiosk.conf
-exec loginctl terminate-user "$KIOSK_USER"
+if pkill -u "$KIOSK_USER" -x 'chromium|firefox-esr|firefox|firefox-bin|pcmanfm'; then
+    echo "Kiosk session restarting."
+else
+    echo "No running kiosk browser found for user $KIOSK_USER (is the kiosk logged in?)."
+fi
 EOF
     cat >/usr/local/sbin/kiosk-set-url <<'EOF'
 #!/bin/bash
@@ -606,11 +791,26 @@ EOF
     fi
 }
 
+write_xsession() {
+    install -d "$XSESSIONS_DIR"
+    cat >"$XSESSIONS_DIR/kiosk.desktop" <<'EOF'
+[Desktop Entry]
+Name=Kiosk
+Comment=Locked-down browser kiosk
+Exec=/usr/local/lib/kiosk/session.sh
+TryExec=/usr/local/lib/kiosk/session.sh
+Type=Application
+DesktopNames=Kiosk
+EOF
+    chmod 644 "$XSESSIONS_DIR/kiosk.desktop"
+}
+
 step_session() {
     say "Writing the kiosk session"
     write_session_files
     write_admin_helpers
     write_browser_policies
+    write_xsession
 
     # Default file manager for "show in folder" from the browser
     cat >/etc/xdg/mimeapps.list <<'EOF'
@@ -618,29 +818,266 @@ step_session() {
 inode/directory=pcmanfm.desktop
 EOF
 
-    # Autologin on tty1
-    install -d /etc/systemd/system/getty@tty1.service.d
-    cat >/etc/systemd/system/getty@tty1.service.d/autologin.conf <<EOF
-[Service]
-ExecStart=
-ExecStart=-/sbin/agetty --autologin $KIOSK_USER --noclear %I \$TERM
-Type=idle
-EOF
-
-    # Start X for the kiosk user only (root-owned, so guests cannot tamper with it)
-    cat >/etc/profile.d/kiosk-autostart.sh <<'EOF'
-# Start the kiosk X session on tty1 for the kiosk user only.
-if [ -r /etc/kiosk/kiosk.conf ]; then
-    . /etc/kiosk/kiosk.conf
-    if [ "$(id -un)" = "$KIOSK_USER" ] && [ -z "${DISPLAY:-}" ] && [ "${XDG_VTNR:-}" = "1" ]; then
-        startx /usr/local/lib/kiosk/session.sh -- -nolisten tcp "vt${XDG_VTNR}" >"$HOME/.kiosk-session.log" 2>&1
-        sleep 3   # avoid a tight respawn loop if X keeps failing
-        exit 0
-    fi
-fi
-EOF
-    chmod 644 /etc/profile.d/kiosk-autostart.sh
+    # Leftovers of version 2 (autologin on the text console): they would fight the login manager
+    rm -f /etc/profile.d/kiosk-autostart.sh /etc/systemd/system/getty@tty1.service.d/autologin.conf
+    rmdir /etc/systemd/system/getty@tty1.service.d 2>/dev/null || true
     systemctl daemon-reload
+}
+
+# ----------------------------------------------------------------------------
+# Network (NetworkManager: Ethernet + Wi-Fi)
+# ----------------------------------------------------------------------------
+step_network() {
+    say "Configuring networking (NetworkManager)"
+    apt_install network-manager wpasupplicant
+    apt_try wireless-regdb iw
+
+    if ! grep -q 'Managed by NetworkManager (kiosk-setup)' /etc/network/interfaces 2>/dev/null; then
+        [ -f /etc/network/interfaces ] && cp -a /etc/network/interfaces /etc/network/interfaces.kiosk-backup
+        cat >/etc/network/interfaces <<'EOF'
+# Managed by NetworkManager (kiosk-setup). Original saved as interfaces.kiosk-backup
+auto lo
+iface lo inet loopback
+EOF
+    fi
+
+    if [ -n "$WIFI_SSID" ]; then
+        local f="/etc/NetworkManager/system-connections/kiosk-wifi.nmconnection" uuid
+        uuid="$(cat /proc/sys/kernel/random/uuid)"
+        install -d -m 755 /etc/NetworkManager/system-connections
+        umask 077
+        {
+            printf '[connection]\nid=kiosk-wifi\nuuid=%s\ntype=wifi\nautoconnect=true\n\n' "$uuid"
+            printf '[wifi]\nmode=infrastructure\nssid=%s\n\n' "$WIFI_SSID"
+            if [ -n "$WIFI_PSK" ]; then
+                printf '[wifi-security]\nkey-mgmt=wpa-psk\npsk=%s\n\n' "$WIFI_PSK"
+            fi
+            printf '[ipv4]\nmethod=auto\n\n[ipv6]\nmethod=auto\n'
+        } >"$f"
+        umask 022
+        chmod 600 "$f"
+    fi
+    systemctl enable NetworkManager >/dev/null 2>&1 || true
+}
+
+# ----------------------------------------------------------------------------
+# SSH
+# ----------------------------------------------------------------------------
+step_ssh() {
+    [ "$WANT_SSH" = 1 ] || return 0
+    say "Configuring SSH"
+    if [ "$CREATE_ADMIN" = 1 ]; then
+        adduser --gecos "" "$ADMIN_USER" </dev/tty >/dev/tty
+    fi
+    apt_install openssh-server
+    apt_try avahi-daemon   # lets you reach the machine as <hostname>.local
+
+    local home
+    home="$(getent passwd "$ADMIN_USER" | cut -d: -f6)"
+    if [ -n "$ADMIN_PUBKEY" ]; then
+        install -d -m 700 -o "$ADMIN_USER" -g "$ADMIN_USER" "$home/.ssh"
+        touch "$home/.ssh/authorized_keys"
+        grep -qxF "$ADMIN_PUBKEY" "$home/.ssh/authorized_keys" || echo "$ADMIN_PUBKEY" >>"$home/.ssh/authorized_keys"
+        chown "$ADMIN_USER:$ADMIN_USER" "$home/.ssh/authorized_keys"
+        chmod 600 "$home/.ssh/authorized_keys"
+    fi
+
+    install -d -m 755 /etc/ssh/sshd_config.d
+    {
+        echo "PermitRootLogin no"
+        echo "AllowUsers $ADMIN_USER"
+        echo "MaxAuthTries 4"
+        echo "X11Forwarding no"
+        [ -n "$ADMIN_PUBKEY" ] && echo "PasswordAuthentication no"
+    } >/etc/ssh/sshd_config.d/10-kiosk.conf
+
+    if sshd -t 2>/dev/null; then
+        systemctl enable ssh >/dev/null 2>&1 || true
+        systemctl restart ssh
+    else
+        warn "sshd config test failed: removing my SSH settings."
+        rm -f /etc/ssh/sshd_config.d/10-kiosk.conf
+    fi
+}
+
+# ----------------------------------------------------------------------------
+# Desktop cleanup (back to a minimal system)
+# ----------------------------------------------------------------------------
+protect_packages() { # mark what we must keep as manually installed, so autoremove never takes it
+    local keep
+    keep="$(dpkg-query -W -f='${Package} ${db:Status-Status}\n' 2>/dev/null \
+        | awk '$2=="installed" && $1 ~ /^(network-manager|wpasupplicant|openssh-server|sudo|cups|cups-.*|printer-driver-.*|hplip.*|foomatic-.*|openprinting-ppds|lightdm|lightdm-gtk-greeter|sddm|avahi-daemon)$/ {print $1}')"
+    if [ -n "$keep" ]; then
+        # shellcheck disable=SC2086
+        apt-mark manual $keep >/dev/null
+    fi
+    return 0
+}
+
+step_cleanup() {
+    [ "$DO_CLEANUP" = 1 ] || return 0
+    say "Removing the desktop environment and preinstalled applications"
+    build_removal_list
+    if [ "${#REMOVE_PKGS[@]}" -eq 0 ]; then echo "Nothing to remove."; return 0; fi
+    printf '%s\n' "${REMOVE_PKGS[@]}" >"$REMOVAL_LIST_FILE"
+    protect_packages
+
+    # Dry run first: if apt would drag a package we need along, do not touch anything.
+    local sim bad
+    sim="$(apt-get -s purge "${REMOVE_PKGS[@]}" 2>/dev/null | awk '/^Purg /{print $2}')" || sim=""
+    if [ -z "$sim" ]; then
+        warn "Could not simulate the removal: desktop cleanup skipped."
+        return 0
+    fi
+    bad="$(printf '%s\n' "$sim" | grep -E "^($(protected_re))$" || true)"
+    if [ -n "$bad" ]; then
+        warn "Removing the desktop would also remove packages the kiosk needs: desktop cleanup skipped."
+        printf '    %s\n' $bad >&2
+        return 0
+    fi
+
+    DEBIAN_FRONTEND=noninteractive apt-get purge "${APT_OPTS[@]}" "${REMOVE_PKGS[@]}" \
+        || warn "Some packages could not be removed (see the log): continuing."
+    DEBIAN_FRONTEND=noninteractive apt-get autoremove --purge "${APT_OPTS[@]}" \
+        || warn "autoremove failed: continuing."
+    return 0
+}
+
+# ----------------------------------------------------------------------------
+# Login manager: detect it and configure the autologin on the kiosk session
+# ----------------------------------------------------------------------------
+comment_keys() { # comment_keys FILE KEY_REGEX [SECTION]  (comments active "key =" lines)
+    local file="$1" re="$2" sec="${3:-}" tmp
+    [ -f "$file" ] || return 0
+    tmp="$(mktemp)"
+    awk -v re="$re" -v sec="$sec" '
+        /^\[/ { insec = (sec == "" || $0 == "[" sec "]") }
+        { if (insec && $0 ~ ("^(" re ")[ \t]*=")) print "# disabled by kiosk-setup: " $0; else print }
+    ' "$file" >"$tmp"
+    if ! cmp -s "$file" "$tmp"; then
+        [ -e "$file.kiosk-backup" ] || cp -a "$file" "$file.kiosk-backup"
+        cat "$tmp" >"$file"
+    fi
+    rm -f "$tmp"
+    return 0
+}
+
+ini_set() { # ini_set FILE SECTION KEY VALUE  (set key in [SECTION], replacing a commented default)
+    local file="$1" sec="$2" key="$3" val="$4" tmp
+    [ -f "$file" ] || : >"$file"
+    tmp="$(mktemp)"
+    awk -v sec="$sec" -v key="$key" -v val="$val" '
+        /^\[/ {
+            if (insec && !done) { print key "=" val; done = 1 }
+            insec = ($0 == "[" sec "]"); if (insec) seen = 1
+        }
+        insec && $0 ~ ("^#?[ \t]*" key "[ \t]*=") { if (!done) { print key "=" val; done = 1 }; next }
+        { print }
+        END { if (!done) { if (!seen) print "[" sec "]"; print key "=" val } }
+    ' "$file" >"$tmp"
+    cat "$tmp" >"$file"
+    rm -f "$tmp"
+    return 0
+}
+
+dm_lightdm() {
+    install -d "$LIGHTDM_CONF_DIR"
+    cat >"$LIGHTDM_CONF_DIR/99-kiosk.conf" <<EOF
+[Seat:*]
+autologin-user=$KIOSK_USER
+autologin-user-timeout=0
+autologin-session=kiosk
+user-session=kiosk
+allow-guest=false
+xserver-command=X -s 0 -dpms
+EOF
+    # /etc/lightdm/lightdm.conf has the highest priority: switch off older autologin settings there
+    comment_keys "$LIGHTDM_MAIN_CONF" 'autologin-user-timeout|autologin-user|autologin-session|user-session|autologin-guest'
+    rm -f "$LIGHTDM_CONF_DIR/12-autologin.conf"
+    return 0
+}
+
+dm_sddm() {
+    install -d "$SDDM_CONF_DIR"
+    cat >"$SDDM_CONF_DIR/99-kiosk.conf" <<EOF
+[Autologin]
+User=$KIOSK_USER
+Session=kiosk.desktop
+Relogin=true
+EOF
+    comment_keys "$SDDM_MAIN_CONF" 'User|Session|Relogin' 'Autologin'
+    return 0
+}
+
+dm_gdm3() {
+    install -d "$GDM_DIR" "$ACCOUNTS_DIR"
+    local f
+    for f in "$GDM_DIR/daemon.conf" "$GDM_DIR/custom.conf"; do
+        ini_set "$f" daemon AutomaticLoginEnable true
+        ini_set "$f" daemon AutomaticLogin "$KIOSK_USER"
+        ini_set "$f" daemon WaylandEnable false   # the kiosk session is an X11 session
+    done
+    cat >"$ACCOUNTS_DIR/$KIOSK_USER" <<'EOF'
+[User]
+Session=kiosk
+XSession=kiosk
+SystemAccount=false
+EOF
+    chmod 600 "$ACCOUNTS_DIR/$KIOSK_USER"
+    return 0
+}
+
+install_lightdm() {
+    local had_policy=0
+    [ -e /usr/sbin/policy-rc.d ] && had_policy=1
+    # do not let the new login manager start (and grab the screen) while the script is running
+    if [ "$had_policy" = 0 ]; then
+        printf '#!/bin/sh\nexit 101\n' >/usr/sbin/policy-rc.d
+        chmod 755 /usr/sbin/policy-rc.d
+    fi
+    echo 'lightdm shared/default-x-display-manager select lightdm' | debconf-set-selections
+    apt_install lightdm lightdm-gtk-greeter
+    if [ "$had_policy" = 0 ]; then rm -f /usr/sbin/policy-rc.d; fi
+    return 0
+}
+
+enable_dm() { # enable_dm NAME: make it the only login manager and boot to the graphical target
+    local dm="$1" other path
+    for other in gdm3 sddm lightdm lxdm slim xdm nodm; do
+        if [ "$other" != "$dm" ]; then systemctl disable "$other.service" >/dev/null 2>&1 || true; fi
+    done
+    path="$(command -v "$dm" || echo "/usr/sbin/$dm")"
+    echo "$path" >"$DEFAULT_DM_FILE"
+    rm -f /etc/systemd/system/display-manager.service
+    systemctl enable "$dm.service" >/dev/null 2>&1 || warn "could not enable $dm.service"
+    systemctl set-default graphical.target >/dev/null 2>&1 || true
+    return 0
+}
+
+step_display_manager() {
+    say "Configuring the login manager (autologin as $KIOSK_USER)"
+    local dm
+    dm="$(detect_display_manager)"
+    case "$dm" in
+        lightdm|sddm|gdm3) echo "Login manager found: $dm" ;;
+        *)
+            if [ -n "$dm" ]; then
+                warn "Login manager '$dm' is not supported here: installing LightDM instead."
+            else
+                echo "No login manager found: installing LightDM."
+            fi
+            install_lightdm
+            dm="lightdm"
+            ;;
+    esac
+    case "$dm" in
+        lightdm) dm_lightdm ;;
+        sddm)    dm_sddm ;;
+        gdm3)    dm_gdm3 ;;
+    esac
+    enable_dm "$dm"
+    DM_USED="$dm"
+    return 0
 }
 
 # ----------------------------------------------------------------------------
@@ -737,82 +1174,6 @@ EOF
 }
 
 # ----------------------------------------------------------------------------
-# SSH
-# ----------------------------------------------------------------------------
-step_ssh() {
-    [ "$WANT_SSH" = 1 ] || return 0
-    say "Configuring SSH"
-    if [ "$CREATE_ADMIN" = 1 ]; then
-        adduser --gecos "" "$ADMIN_USER" </dev/tty >/dev/tty
-    fi
-    apt_install openssh-server
-    apt_try avahi-daemon   # lets you reach the machine as <hostname>.local
-
-    local home
-    home="$(getent passwd "$ADMIN_USER" | cut -d: -f6)"
-    if [ -n "$ADMIN_PUBKEY" ]; then
-        install -d -m 700 -o "$ADMIN_USER" -g "$ADMIN_USER" "$home/.ssh"
-        touch "$home/.ssh/authorized_keys"
-        grep -qxF "$ADMIN_PUBKEY" "$home/.ssh/authorized_keys" || echo "$ADMIN_PUBKEY" >>"$home/.ssh/authorized_keys"
-        chown "$ADMIN_USER:$ADMIN_USER" "$home/.ssh/authorized_keys"
-        chmod 600 "$home/.ssh/authorized_keys"
-    fi
-
-    install -d -m 755 /etc/ssh/sshd_config.d
-    {
-        echo "PermitRootLogin no"
-        echo "AllowUsers $ADMIN_USER"
-        echo "MaxAuthTries 4"
-        echo "X11Forwarding no"
-        [ -n "$ADMIN_PUBKEY" ] && echo "PasswordAuthentication no"
-    } >/etc/ssh/sshd_config.d/10-kiosk.conf
-
-    if sshd -t 2>/dev/null; then
-        systemctl enable ssh >/dev/null 2>&1 || true
-        systemctl restart ssh
-    else
-        warn "sshd config test failed: removing my SSH settings."
-        rm -f /etc/ssh/sshd_config.d/10-kiosk.conf
-    fi
-}
-
-# ----------------------------------------------------------------------------
-# Network (NetworkManager: Ethernet + Wi-Fi)
-# ----------------------------------------------------------------------------
-step_network() {
-    say "Configuring networking (NetworkManager)"
-    apt_install network-manager wpasupplicant
-    apt_try wireless-regdb iw
-
-    if ! grep -q 'Managed by NetworkManager (kiosk-setup)' /etc/network/interfaces 2>/dev/null; then
-        [ -f /etc/network/interfaces ] && cp -a /etc/network/interfaces /etc/network/interfaces.kiosk-backup
-        cat >/etc/network/interfaces <<'EOF'
-# Managed by NetworkManager (kiosk-setup). Original saved as interfaces.kiosk-backup
-auto lo
-iface lo inet loopback
-EOF
-    fi
-
-    if [ -n "$WIFI_SSID" ]; then
-        local f="/etc/NetworkManager/system-connections/kiosk-wifi.nmconnection" uuid
-        uuid="$(cat /proc/sys/kernel/random/uuid)"
-        install -d -m 755 /etc/NetworkManager/system-connections
-        umask 077
-        {
-            printf '[connection]\nid=kiosk-wifi\nuuid=%s\ntype=wifi\nautoconnect=true\n\n' "$uuid"
-            printf '[wifi]\nmode=infrastructure\nssid=%s\n\n' "$WIFI_SSID"
-            if [ -n "$WIFI_PSK" ]; then
-                printf '[wifi-security]\nkey-mgmt=wpa-psk\npsk=%s\n\n' "$WIFI_PSK"
-            fi
-            printf '[ipv4]\nmethod=auto\n\n[ipv6]\nmethod=auto\n'
-        } >"$f"
-        umask 022
-        chmod 600 "$f"
-    fi
-    systemctl enable NetworkManager >/dev/null 2>&1 || true
-}
-
-# ----------------------------------------------------------------------------
 # Boot speed, slimming
 # ----------------------------------------------------------------------------
 set_grub_var() { # set_grub_var KEY VALUE [file]
@@ -877,25 +1238,28 @@ main() {
     step_locale_keyboard
     step_hostname
     step_session
+    step_network
+    step_ssh
+    step_cleanup
+    step_display_manager
     step_lockdown
     step_updates
     step_usb
-    step_ssh
-    step_network
     step_boot
     step_slim
 
     say "Done!"
     cat <<EOF
 
-Kiosk installed. After the reboot the machine logs in as '$KIOSK_USER' and opens
-$START_URL in $BROWSER.
+Kiosk installed. After the reboot the login manager ($DM_USED) logs in as '$KIOSK_USER'
+and the kiosk session opens $START_URL in $BROWSER.
 
 Useful commands (as root / sudo):
-  kiosk-set-url https://new.example.com   change the start page and restart the session
-  kiosk-restart-session                   restart the guest session
+  kiosk-set-url https://new.example.com   change the start page and restart the browser
+  kiosk-restart-session                   restart the guest's browser
   systemd-analyze                         boot time (after the first reboot)
   Log of this installation: $LOG_FILE
+  Log of the kiosk session: ~$KIOSK_USER/.kiosk-session.log
 
 Read README.md for printers, SSH keys, Wi-Fi and troubleshooting.
 EOF
