@@ -34,6 +34,7 @@ GDM_DIR="/etc/gdm3"
 ACCOUNTS_DIR="/var/lib/AccountsService/users"
 PRINTERS_CONF="/etc/cups/printers.conf"
 REMOVAL_LIST_FILE="/var/log/kiosk-setup-removal-list.txt"
+SAVER_HACK_DIRS="/usr/libexec/xscreensaver /usr/lib/xscreensaver"
 
 # ----------------------------------------------------------------------------
 # Output helpers
@@ -165,7 +166,9 @@ REMOVE_KEEP_RE='gnome-keyring.*|gnome-themes-extra.*|gnome-icon-theme'
 
 build_removal_list() { # fills REMOVE_PKGS (needs BROWSER)
     REMOVE_PKGS=()
-    local re="$REMOVE_DE_RE|$REMOVE_APPS_RE" p
+    local re="$REMOVE_DE_RE|$REMOVE_APPS_RE" keep="$REMOVE_KEEP_RE" p
+    # the screensaver we install ourselves must survive the cleanup
+    if [ "${WANT_SAVER:-0}" = 1 ]; then keep="$keep|xscreensaver|xscreensaver-.*"; fi
     if [ "$BROWSER" = "chromium" ]; then
         re="$re|firefox|firefox-l10n-.*|firefox-esr|firefox-esr-l10n-.*"
     else
@@ -176,15 +179,16 @@ build_removal_list() { # fills REMOVE_PKGS (needs BROWSER)
     while IFS= read -r p; do
         if [ -n "$p" ]; then REMOVE_PKGS+=("$p"); fi
     done < <(dpkg-query -W -f='${Package} ${db:Status-Status}\n' 2>/dev/null \
-        | awk -v re="$re" -v keep="$REMOVE_KEEP_RE" \
+        | awk -v re="$re" -v keep="$keep" \
             '$2=="installed" && $1 ~ ("^(" re ")$") && $1 !~ ("^(" keep ")$") {print $1}' | sort -u)
     return 0
 }
 
 protected_re() { # packages whose removal means the cleanup must not run
-    local b
+    local b s=""
     if [ "$BROWSER" = "chromium" ]; then b='chromium|chromium-.*'; else b="$BROWSER|$BROWSER-.*"; fi
-    printf '%s' "openbox|pcmanfm|libfm[a-z0-9-]*|$b|network-manager|wpasupplicant|openssh-server|sudo|cups|cups-.*|printer-driver-.*|hplip|lightdm|lightdm-gtk-greeter|sddm|xserver-xorg|xserver-xorg-core|xorg|systemd|systemd-sysv|udisks2|unattended-upgrades|cron|locales|console-setup|keyboard-configuration|xprintidle|dbus|dbus-x11|dbus-user-session|pipewire|wireplumber|apt|dpkg|linux-image-.*|grub-.*|firmware-.*|bash|coreutils|libc6"
+    if [ "${WANT_SAVER:-0}" = 1 ]; then s='|xscreensaver|xscreensaver-.*'; fi
+    printf '%s' "openbox|pcmanfm$s|libfm[a-z0-9-]*|$b|network-manager|wpasupplicant|openssh-server|sudo|cups|cups-.*|printer-driver-.*|hplip|lightdm|lightdm-gtk-greeter|sddm|xserver-xorg|xserver-xorg-core|xorg|systemd|systemd-sysv|udisks2|unattended-upgrades|cron|locales|console-setup|keyboard-configuration|xprintidle|dbus|dbus-x11|dbus-user-session|pipewire|wireplumber|apt|dpkg|linux-image-.*|grub-.*|firmware-.*|bash|coreutils|libc6"
 }
 
 # ----------------------------------------------------------------------------
@@ -296,6 +300,21 @@ collect_answers() {
         echo "Invalid hostname." >/dev/tty
     done
 
+    # asked before the cleanup, because the cleanup must not remove the screensaver
+    WANT_SAVER=0; SAVER_MINUTES=5
+    if [ "$IDLE_MINUTES" -gt 1 ]; then
+        if ask_yn "Install a screensaver (XScreenSaver with Flurry, no lock, no logo)?" Y; then
+            WANT_SAVER=1
+            while true; do
+                SAVER_MINUTES="$(ask "  Start the screensaver after how many idle minutes" "$((IDLE_MINUTES > 5 ? 5 : 1))")"
+                if [[ "$SAVER_MINUTES" =~ ^[0-9]+$ ]] && [ "$SAVER_MINUTES" -ge 1 ] && [ "$SAVER_MINUTES" -lt "$IDLE_MINUTES" ]; then break; fi
+                echo "Enter a number between 1 and $((IDLE_MINUTES - 1)): the session reset happens at $IDLE_MINUTES min." >/dev/tty
+            done
+        fi
+    else
+        echo "Idle reset is 1 minute: a screensaver would never show, skipping that question." >/dev/tty
+    fi
+
     ask_cleanup
 
     if ask_yn "Make USB storage read-only for guests?" Y; then USB_RO=1; else USB_RO=0; fi
@@ -385,6 +404,7 @@ confirm_answers() {
  Browser ............. $BROWSER
  Start page .......... $START_URL
  Idle reset .......... $IDLE_MINUTES min
+ Screensaver ......... $([ "$WANT_SAVER" = 1 ] && echo "XScreenSaver (Flurry) after $SAVER_MINUTES min" || echo no)
  Hostname ............ $NEW_HOSTNAME
  USB read-only ....... $([ "$USB_RO" = 1 ] && echo yes || echo no)
  Printing (CUPS) ..... $printing
@@ -472,6 +492,15 @@ step_packages() {
     fi
 
     if [ "$WANT_FONTS" = 1 ]; then apt_try fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji; fi
+    if [ "$WANT_SAVER" = 1 ]; then
+        apt_install xscreensaver
+        apt_try xscreensaver-gl xscreensaver-gl-extra   # OpenGL hacks, Flurry included
+        saver_ok=0
+        for d in $SAVER_HACK_DIRS; do [ -x "$d/flurry" ] && saver_ok=1; done
+        if [ "$saver_ok" = 0 ]; then
+            warn "The Flurry hack was not found after installing xscreensaver-gl: the screensaver will stay black. Check: dpkg -L xscreensaver-gl | grep -i flurry"
+        fi
+    fi
     if [ "$WANT_AUDIO" = 1 ]; then
         apt_install pipewire pipewire-pulse pipewire-alsa wireplumber alsa-utils
         systemctl --global enable pipewire.socket pipewire-pulse.socket wireplumber.service >/dev/null 2>&1 || true
@@ -567,6 +596,27 @@ IDLE_MINUTES=$IDLE_MINUTES
 EOF
     chmod 644 "$CONF_DIR/kiosk.conf"
 
+    rm -f "$CONF_DIR/xscreensaver"
+    if [ "${WANT_SAVER:-0}" = 1 ]; then
+        # Simple, no-lock screensaver: Flurry only, starts after SAVER_MINUTES idle minutes.
+        {
+            printf 'timeout:\t0:%02d:00\n' "$SAVER_MINUTES"
+            printf 'cycle:\t0:10:00\n'
+            printf 'lock:\tFalse\n'
+            printf 'lockTimeout:\t0:00:00\n'
+            printf 'splash:\tFalse\n'
+            printf 'fade:\tFalse\n'
+            printf 'unfade:\tFalse\n'
+            printf 'dpmsEnabled:\tFalse\n'
+            printf 'mode:\tone\n'
+            printf 'selected:\t0\n'
+            printf 'programs:\t\t\t\t\t\\\n'
+            printf '\tGL: flurry -root\t\t\t\t\\\n'
+            printf '\t\n'
+        } >"$CONF_DIR/xscreensaver"
+        chmod 644 "$CONF_DIR/xscreensaver"
+    fi
+
     # --- wipe: remove everything a guest may have left behind -------------
     cat >"$LIB_DIR/wipe.sh" <<'EOF'
 #!/bin/bash
@@ -608,6 +658,14 @@ xset -dpms
 xset s noblank
 setxkbmap -layout it -option ""
 xsetroot -solid black
+
+# Optional screensaver (config written by kiosk-setup.sh; no file = no screensaver).
+# It never locks: the idle reset below wipes the guest's session anyway.
+SAVER_CONF="$(dirname "$CONF")/xscreensaver"
+if [ -r "$SAVER_CONF" ] && command -v xscreensaver >/dev/null 2>&1; then
+    install -m 600 "$SAVER_CONF" "$HOME/.xscreensaver"
+    xscreensaver -no-splash &
+fi
 
 launch_browser() {
     case "$BROWSER" in
